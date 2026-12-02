@@ -21,13 +21,13 @@ struct JSIConverter<jni::local_ref<JTypedPromise<JNIResult>>> final {
     auto javaPromise = JavaPromise::create();
     auto owner = makeSharedGlobalRef(jni::make_global(javaPromise));
     if constexpr (std::is_void_v<Result>) {
-      nativePromise.addOnResolvedListener([owner] { (*owner)->cthis()->resolve(JUnit::instance()); });
+      nativePromise.addOnResolvedListener([owner] { JPromise::resolve(*owner, JUnit::instance()); });
     } else {
-      nativePromise.addOnResolvedListener([owner](const Result& result) { (*owner)->cthis()->resolve(*result); });
+      nativePromise.addOnResolvedListener([owner](const Result& result) { JPromise::resolve(*owner, *result); });
     }
     // Destroying the pending native Promise, e.g. on the JS engine's GC thread, rejects it.
     nativePromise.addOnRejectedListener(
-        [owner](const std::exception_ptr& error) { runAttached([&] { (*owner)->cthis()->reject(error); }); });
+        [owner](const std::exception_ptr& error) { runAttached([&] { JPromise::reject(*owner, error); }); });
     return javaPromise;
   }
 
@@ -35,18 +35,17 @@ struct JSIConverter<jni::local_ref<JTypedPromise<JNIResult>>> final {
     requires(std::is_void_v<Result> || JSIEncodable<Result>)
   {
     auto nativePromise = Promise<Result>::pending();
-    const auto state = value->cthis()->getPromise();
-    state.addOnResolvedListener([nativePromise](const JPromise::ResultType& result) {
+    JPromise::addOnResolvedListener(value, [nativePromise](jni::alias_ref<jni::JObject> result) {
       if constexpr (std::is_void_v<JNIResult>) {
         nativePromise.resolve();
       } else {
         using JavaResult = typename detail::JNIPromiseResult<JNIResult>::JavaClass;
-        auto object = jni::alias_ref<jni::JObject>(result);
-        auto typedResult = jni::static_ref_cast<JavaResult>(object);
+        auto typedResult = jni::static_ref_cast<JavaResult>(result);
         nativePromise.resolve(makeSharedGlobalRef<JavaResult>(jni::make_global(typedResult)));
       }
     });
-    state.addOnRejectedListener([nativePromise](const std::exception_ptr& error) { nativePromise.reject(std::exception_ptr(error)); });
+    JPromise::addOnRejectedListener(value,
+                                    [nativePromise](const std::exception_ptr& error) { nativePromise.reject(std::exception_ptr(error)); });
     return JSIConverter<Promise<Result>>::toJSI(runtime, nativePromise);
   }
 

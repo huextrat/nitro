@@ -8,10 +8,15 @@
 #pragma once
 
 #include "JNIConverter+Error.hpp"
-#include <NitroModules/Promise.hpp>
+#include <NitroModules/NitroLogger.hpp>
+#include <cassert>
 #include <exception>
 #include <fbjni/fbjni.h>
+#include <functional>
+#include <mutex>
+#include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace margelo::nitro {
 
@@ -34,15 +39,28 @@ struct JOnRejectedCallback : public jni::JavaClass<JOnRejectedCallback> {
 };
 
 /**
- * JNI wrapper around the shared C++ Promise.
+ * JNI state of a Kotlin `Promise`.
+ *
+ * The settled value lives in the Kotlin object (`mResult` / `mError`), so the JVM's GC owns it. This class only keeps the
+ * settlement state and the pending listeners. A settled Promise therefore holds no JNI global reference. ART's GC does
+ * not run because its global reference table fills up, so retaining one per settled Promise until the Kotlin object is
+ * collected aborts the process once ~51,200 Promises settle between two collections.
+ *
+ * Resolved listeners borrow the result while they run. Listeners added after settlement read it back from the Kotlin
+ * object, which is why the listener functions take that object.
+ *
  * Calls and destruction require an attached calling thread.
  */
 class JPromise final : public jni::HybridClass<JPromise> {
 public:
   static constexpr auto kJavaDescriptor = "Lcom/margelo/nitro/core/Promise;";
-  using ResultType = jni::global_ref<jni::JObject>;
+  using OnResolvedFunc = std::function<void(jni::alias_ref<jni::JObject>)>;
+  using OnRejectedFunc = std::function<void(const std::exception_ptr&)>;
 
 private:
+  using ErrorConverter = JNIConverter<std::exception_ptr, jni::local_ref<jni::JThrowable>>;
+  enum class State { Pending, Resolved, Rejected };
+
   /**
    * Create a new, still unresolved `JPromise` from Java.
    */
@@ -59,42 +77,121 @@ public:
   }
 
 public:
-  void resolve(jni::alias_ref<jni::JObject> result) {
-    _promise.resolve(jni::make_global(result));
+  static void resolve(jni::alias_ref<javaobject> self, jni::alias_ref<jni::JObject> result) {
+    static const auto resultField = javaClassStatic()->getField<jobject>("mResult");
+    auto* promise = self->cthis();
+    std::unique_lock lock(promise->_mutex);
+    assert(promise->_state == State::Pending && "Promise<T> cannot be resolved/rejected twice!");
+    self->setFieldValue(resultField, result.get());
+    promise->_state = State::Resolved;
+    auto listeners = std::move(promise->_onResolvedListeners);
+    auto dropped = std::move(promise->_onRejectedListeners);
+
+    lock.unlock();
+    for (const auto& listener : listeners) {
+      listener(result);
+    }
   }
-  void reject(jni::alias_ref<jni::JThrowable> error) {
-    _promise.reject(JNIConverter<std::exception_ptr, jni::local_ref<jni::JThrowable>>::fromJNI(error));
+  static void reject(jni::alias_ref<javaobject> self, jni::alias_ref<jni::JThrowable> error) {
+    settleRejected(self, error, ErrorConverter::fromJNI(error));
   }
-  void reject(std::exception_ptr error) {
-    _promise.reject(std::move(error));
+  static void reject(jni::alias_ref<javaobject> self, const std::exception_ptr& error) {
+    auto throwable = ErrorConverter::toJNI(error);
+    settleRejected(self, throwable, error);
   }
 
 public:
-  /** Borrow the shared state while this JNI owner is alive. Wiring listeners requires an attached thread. */
-  const Promise<ResultType>& getPromise() const {
-    return _promise;
+  /** Calls `onResolved` with the result once `self` resolves, or now if it already did. Dropped if it rejects. */
+  static void addOnResolvedListener(jni::alias_ref<javaobject> self, OnResolvedFunc&& onResolved) {
+    static const auto resultField = javaClassStatic()->getField<jobject>("mResult");
+    auto* promise = self->cthis();
+    std::unique_lock lock(promise->_mutex);
+    switch (promise->_state) {
+      case State::Pending:
+        promise->_onResolvedListeners.push_back(std::move(onResolved));
+        break;
+      case State::Resolved: {
+        auto result = self->getFieldValue(resultField);
+        lock.unlock();
+        onResolved(result);
+        break;
+      }
+      case State::Rejected:
+        break;
+    }
+  }
+  /** Calls `onRejected` with the error once `self` rejects, or now if it already did. Dropped if it resolves. */
+  static void addOnRejectedListener(jni::alias_ref<javaobject> self, OnRejectedFunc&& onRejected) {
+    static const auto errorField = javaClassStatic()->getField<jthrowable>("mError");
+    auto* promise = self->cthis();
+    std::unique_lock lock(promise->_mutex);
+    switch (promise->_state) {
+      case State::Pending:
+        promise->_onRejectedListeners.push_back(std::move(onRejected));
+        break;
+      case State::Rejected: {
+        auto error = ErrorConverter::fromJNI(self->getFieldValue(errorField));
+        lock.unlock();
+        onRejected(error);
+        break;
+      }
+      case State::Resolved:
+        break;
+    }
   }
 
 private:
-  void rejectJava(jni::alias_ref<jni::JThrowable> error) {
-    reject(error);
+  static void settleRejected(jni::alias_ref<javaobject> self, jni::alias_ref<jni::JThrowable> throwable, const std::exception_ptr& error) {
+    static const auto errorField = javaClassStatic()->getField<jthrowable>("mError");
+    auto* promise = self->cthis();
+    std::unique_lock lock(promise->_mutex);
+    assert(promise->_state == State::Pending && "Promise<T> cannot be resolved/rejected twice!");
+    self->setFieldValue(errorField, throwable.get());
+    promise->_state = State::Rejected;
+    auto listeners = std::move(promise->_onRejectedListeners);
+    auto dropped = std::move(promise->_onResolvedListeners);
+
+    lock.unlock();
+    for (const auto& listener : listeners) {
+      listener(error);
+    }
   }
-  void addOnResolvedListenerJava(jni::alias_ref<JOnResolvedCallback> callback) {
-    _promise.addOnResolvedListener([callback = jni::make_global(callback)](const ResultType& result) { callback->onResolved(result); });
+
+  static void rejectJava(jni::alias_ref<jhybridobject> self, jni::alias_ref<jni::JThrowable> error) {
+    reject(self, error);
   }
-  void addOnRejectedListenerJava(jni::alias_ref<JOnRejectedCallback> callback) {
-    _promise.addOnRejectedListener([callback = jni::make_global(callback)](const std::exception_ptr& error) {
-      callback->onRejected(JNIConverter<std::exception_ptr, jni::local_ref<jni::JThrowable>>::toJNI(error));
+  static void addOnResolvedListenerJava(jni::alias_ref<jhybridobject> self, jni::alias_ref<JOnResolvedCallback> callback) {
+    addOnResolvedListener(self,
+                          [callback = jni::make_global(callback)](jni::alias_ref<jni::JObject> result) { callback->onResolved(result); });
+  }
+  static void addOnRejectedListenerJava(jni::alias_ref<jhybridobject> self, jni::alias_ref<JOnRejectedCallback> callback) {
+    addOnRejectedListener(self, [callback = jni::make_global(callback)](const std::exception_ptr& error) {
+      callback->onRejected(ErrorConverter::toJNI(error));
     });
   }
 
 private:
   JPromise() = default;
 
+public:
+  ~JPromise() override {
+    // The Kotlin object is gone, so a Promise destroyed while pending can only reject its native listeners.
+    if (_state == State::Pending) {
+      Logger::log(LogLevel::Warning, "Promise", "Promise was destroyed while still pending!");
+      auto error = std::make_exception_ptr(std::runtime_error("Timeouted! Promise was destroyed in native."));
+      for (const auto& listener : _onRejectedListeners) {
+        listener(error);
+      }
+    }
+  }
+
 private:
   friend HybridBase;
   using HybridBase::HybridBase;
-  Promise<ResultType> _promise = Promise<ResultType>::pending();
+  std::mutex _mutex;
+  State _state = State::Pending;
+  std::vector<OnResolvedFunc> _onResolvedListeners;
+  std::vector<OnRejectedFunc> _onRejectedListeners;
 
 public:
   static void registerNatives() {

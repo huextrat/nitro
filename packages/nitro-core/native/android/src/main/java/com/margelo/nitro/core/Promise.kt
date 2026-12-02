@@ -31,6 +31,16 @@ class Promise<T> {
   @DoNotStrip
   private val mHybridData: HybridData
 
+  // The settled value, written and read only by native code under its lock. Keeping it in this object lets the GC own it,
+  // instead of a JNI global reference that native code would hold until this object is collected.
+  @Keep
+  @DoNotStrip
+  private var mResult: Any? = null
+
+  @Keep
+  @DoNotStrip
+  private var mError: Throwable? = null
+
   /**
    * Creates a new Promise with fully manual control over the `resolve(..)`/`reject(..)` functions
    */
